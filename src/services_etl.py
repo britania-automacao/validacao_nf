@@ -313,6 +313,18 @@ class LeitorResumosNacionais:
             if matches: return df[matches[0]].fillna(default)
         return pd.Series(default, index=df.index)
 
+    def _obter_coluna_coalesce(self, df: pd.DataFrame, nomes_possiveis: list, default=""):
+        """Combina colunas candidatas linha a linha por ordem de prioridade, ignorando valores vazios/NaN."""
+        resultado = pd.Series(pd.NA, index=df.index, dtype="object")
+        for nome in nomes_possiveis:
+            matches = [c for c in df.columns if str(c).endswith(nome)]
+            for col in matches:
+                serie = df[col].apply(
+                    lambda v: pd.NA if (pd.isna(v) or str(v).strip() == "" or str(v).strip().lower() == "nan") else str(v).strip()
+                )
+                resultado = resultado.fillna(serie)
+        return resultado.fillna(default)
+
     def _obter_coluna_float(self, df: pd.DataFrame, nomes_possiveis: list):
         col_str = self._obter_coluna(df, nomes_possiveis, default="0")
         return pd.to_numeric(col_str, errors='coerce').fillna(0.0)
@@ -359,7 +371,8 @@ class LeitorResumosNacionais:
         nota_raw = self._obter_coluna(df_bruto, ['nNFSe', 'Numero', 'nNFS-e'])
         df_out['Nota_XML'] = nota_raw.astype(str).str.replace('.0', '', regex=False).str.extract(r'(\d+)')[0]
         
-        dh_emi = self._obter_coluna(df_bruto, ['dhEmi', 'DataEmissao', 'Competencia'])
+        # Prioriza dhProc (Data/Hora de Emissão da NFS-e no DANFSe v2.0) com fallback linha a linha para dhEmi/DataEmissao/Competencia
+        dh_emi = self._obter_coluna_coalesce(df_bruto, ['infNFSe_dhProc', 'dhProc', 'dhEmi', 'DataEmissao', 'Competencia'])
         df_out['DataEmissao_XML'] = dh_emi.astype(str).str[:10]
         df_out['MesAno_XML'] = df_out['DataEmissao_XML'].apply(lambda x: str(x)[:7] if len(str(x)) >= 7 else "0000-00")
         df_out['Chave'] = (
