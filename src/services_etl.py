@@ -317,6 +317,19 @@ class LeitorResumosNacionais:
         col_str = self._obter_coluna(df, nomes_possiveis, default="0")
         return pd.to_numeric(col_str, errors='coerce').fillna(0.0)
 
+    def _extrair_empresa_caminho(self, caminho: Path) -> str:
+        """Identifica o ID da empresa pela subpasta (ex.: xml_servicos_nacional/1/...) ou sufixo do arquivo."""
+        try:
+            rel = caminho.relative_to(self.pasta_raiz)
+            if len(rel.parts) > 1 and rel.parts[0].strip().isdigit():
+                return rel.parts[0].strip()
+        except ValueError:
+            pass
+        partes = caminho.stem.split("_")
+        if partes and partes[-1].strip().isdigit():
+            return partes[-1].strip()
+        return ""
+
     def carregar(self) -> pd.DataFrame:
         print("[ETL XML] Buscando planilhas Resumo_Notas_Nacional nas subpastas das empresas...")
         arquivos = list(self.pasta_raiz.rglob("Resumo_Notas_Nacional_*.xlsx"))
@@ -327,6 +340,7 @@ class LeitorResumosNacionais:
             try:
                 df_temp = pd.read_excel(caminho, dtype=str)
                 df_temp['Origem_Arquivo'] = caminho.name
+                df_temp['Empresa_Origem'] = self._extrair_empresa_caminho(caminho)
                 lista_dfs.append(df_temp)
             except Exception: pass
 
@@ -336,6 +350,7 @@ class LeitorResumosNacionais:
         df_out = pd.DataFrame()
         df_out['NSU_XML'] = self._obter_coluna(df_bruto, ['NSU_API'])
         df_out['Origem_XML'] = self._obter_coluna(df_bruto, ['Origem_Arquivo'])
+        df_out['Empresa_XML'] = self._obter_coluna(df_bruto, ['Empresa_Origem']).astype(str).str.strip()
         df_out['Chave_Acesso_NFSe'] = self._obter_coluna(df_bruto, ['Chave_Acesso_NFSe'])
         
         cnpj_raw = self._obter_coluna(df_bruto, ['emit_CNPJ', 'PrestadorServico_CNPJ', 'prest_CNPJ'])
@@ -347,7 +362,12 @@ class LeitorResumosNacionais:
         dh_emi = self._obter_coluna(df_bruto, ['dhEmi', 'DataEmissao', 'Competencia'])
         df_out['DataEmissao_XML'] = dh_emi.astype(str).str[:10]
         df_out['MesAno_XML'] = df_out['DataEmissao_XML'].apply(lambda x: str(x)[:7] if len(str(x)) >= 7 else "0000-00")
-        df_out['Chave'] = df_out['CNPJ_XML'] + "_" + df_out['Nota_XML'] + "_" + df_out['MesAno_XML']
+        df_out['Chave'] = (
+            df_out['Empresa_XML'] + "_" +
+            df_out['CNPJ_XML'] + "_" +
+            df_out['Nota_XML'] + "_" +
+            df_out['MesAno_XML']
+        )
         
         df_out['Nome_XML'] = self._obter_coluna(df_bruto, ['emit_xNome', 'PrestadorServico_RazaoSocial', 'xNome'], "Fornecedor Desconhecido")
         
@@ -415,6 +435,16 @@ class LeitorRelatorioTotvs:
             except ValueError: return 0.0
         return df[nome_coluna].apply(limpar_moeda)
 
+    def _extrair_empresa_caminho(self, caminho: Path) -> str:
+        """Identifica o ID da empresa pela subpasta em entrada_totvs/REB405/{empresa}/..."""
+        try:
+            rel = caminho.relative_to(self.pasta)
+            if len(rel.parts) > 1 and rel.parts[0].strip().isdigit():
+                return rel.parts[0].strip()
+        except ValueError:
+            pass
+        return ""
+
     def processar_relatorio(self) -> pd.DataFrame:
         print(f"[ETL TOTVS] A iniciar a leitura do ERP na pasta: {self.pasta.name}...")
         arquivos_totvs = list(self.pasta.rglob("*.xlsx")) + list(self.pasta.rglob("*.csv"))
@@ -430,6 +460,7 @@ class LeitorRelatorioTotvs:
                         df_temp = pd.read_csv(caminho_relatorio, sep=';', encoding='utf-8', dtype=str)
                     except UnicodeDecodeError:
                         df_temp = pd.read_csv(caminho_relatorio, sep=';', encoding='latin1', dtype=str)
+                df_temp['Empresa_TOTVS'] = self._extrair_empresa_caminho(caminho_relatorio)
                 lista_dfs.append(df_temp)
             except Exception: pass
 
@@ -443,6 +474,7 @@ class LeitorRelatorioTotvs:
             if 'Docto' in df_totvs.columns and 'CNPJ emit' in df_totvs.columns:
                 df_totvs['Nota_TOTVS'] = df_totvs['Docto'].apply(self._limpar_numero_nota)
                 df_totvs['CNPJ_TOTVS'] = df_totvs['CNPJ emit'].apply(self._limpar_cnpj)
+                df_totvs['Empresa_TOTVS'] = df_totvs.get('Empresa_TOTVS', pd.Series("", index=df_totvs.index)).fillna("").astype(str).str.strip()
                 
                 def extract_mes_ano(dt_str):
                     if pd.isna(dt_str) or not dt_str: return "0000-00"
@@ -455,7 +487,7 @@ class LeitorRelatorioTotvs:
                 
                 df_totvs['MesAno_TOTVS'] = df_totvs.get('Dt.Emiss', pd.Series(dtype=str)).apply(extract_mes_ano)
                 df_totvs['Chave'] = df_totvs.apply(
-                    lambda row: f"{row['CNPJ_TOTVS']}_{row['Nota_TOTVS']}_{row['MesAno_TOTVS']}" 
+                    lambda row: f"{row['Empresa_TOTVS']}_{row['CNPJ_TOTVS']}_{row['Nota_TOTVS']}_{row['MesAno_TOTVS']}" 
                     if row['CNPJ_TOTVS'] and row['Nota_TOTVS'] else None, axis=1
                 )
                 df_totvs = df_totvs.dropna(subset=['Chave']).copy()
@@ -799,7 +831,7 @@ class AuditorFiscal:
         ]
 
         colunas_tecnicas = [
-            'Chave', 'CNPJ_XML', 'Nota_XML', 'Nome_XML', 'Origem_XML', '_merge', 
+            'Chave', 'Empresa_XML', 'Empresa_TOTVS', 'CNPJ_XML', 'Nota_XML', 'Nome_XML', 'Origem_XML', '_merge', 
             'Apontamento_Mapeado', 'CNPJ_Merge', 'CNPJ_Limpo', 'Simples_SN', 'Flag_Ret_ISS', 
             'Simples_XML_Resolvido', 'BaseCalculo_XML', 'BaseCalc_TOTVS',
             'Aliq_IRRF_TOTVS', 'Aliq_INSS_TOTVS', 'Aliq_ISS_TOTVS'
