@@ -1,4 +1,5 @@
 # src/services_etl.py
+import csv
 import os
 import re
 import time
@@ -458,6 +459,65 @@ class LeitorRelatorioTotvs:
             pass
         return ""
 
+    def _ler_csv_resiliente(self, caminho: Path) -> pd.DataFrame:
+        """Lê CSV do TOTVS (sep=';') tratando linhas com ';' sem aspas dentro da coluna Narrativa."""
+        for enc in ('utf-8', 'latin1'):
+            try:
+                return pd.read_csv(caminho, sep=';', encoding=enc, dtype=str)
+            except UnicodeDecodeError:
+                continue
+            except pd.errors.ParserError:
+                # Fallback resiliente: reconstrói linhas com ';' extra dentro de Narrativa sem descartar notas
+                try:
+                    err_mode = 'strict' if enc == 'utf-8' else 'replace'
+                    with open(caminho, 'r', encoding=enc, errors=err_mode, newline='') as f:
+                        leitor = csv.reader(f, delimiter=';')
+                        cabecalho_raw = next(leitor, None)
+                        if not cabecalho_raw:
+                            return pd.DataFrame()
+
+                        # Normaliza nomes vazios ou duplicados no cabeçalho
+                        colunas = []
+                        contagem = {}
+                        for i, col in enumerate(cabecalho_raw):
+                            nome = col.strip() if col and col.strip() else f"Unnamed: {i}"
+                            if nome in contagem:
+                                contagem[nome] += 1
+                                nome = f"{nome}.{contagem[nome]}"
+                            else:
+                                contagem[nome] = 0
+                            colunas.append(nome)
+
+                        n_cols = len(colunas)
+                        idx_narr = next((i for i, c in enumerate(colunas) if c.lower() == 'narrativa'), None)
+                        cols_depois = (n_cols - idx_narr - 1) if idx_narr is not None else 0
+
+                        linhas = []
+                        reparadas = 0
+                        for row in leitor:
+                            if not any(cell.strip() for cell in row):
+                                continue
+                            if len(row) > n_cols:
+                                reparadas += 1
+                                if idx_narr is not None:
+                                    if cols_depois > 0:
+                                        narr = ";".join(row[idx_narr : len(row) - cols_depois])
+                                        row = row[:idx_narr] + [narr] + row[len(row) - cols_depois:]
+                                    else:
+                                        narr = ";".join(row[idx_narr:])
+                                        row = row[:idx_narr] + [narr]
+                                else:
+                                    row = row[:n_cols - 1] + [";".join(row[n_cols - 1:])]
+                            elif len(row) < n_cols:
+                                row = row + [""] * (n_cols - len(row))
+                            linhas.append(row)
+
+                    print(f"[ETL TOTVS] {caminho.name}: lido com modo resiliente ({len(linhas)} linhas, {reparadas} com ';' em Narrativa reparadas).")
+                    return pd.DataFrame(linhas, columns=colunas)
+                except UnicodeDecodeError:
+                    continue
+        raise ValueError(f"Não foi possível decodificar ou ler o arquivo CSV: {caminho.name}")
+
     def processar_relatorio(self) -> pd.DataFrame:
         print(f"[ETL TOTVS] A iniciar a leitura do ERP na pasta: {self.pasta.name}...")
         arquivos_totvs = list(self.pasta.rglob("*.xlsx")) + list(self.pasta.rglob("*.csv"))
@@ -469,13 +529,13 @@ class LeitorRelatorioTotvs:
                 if caminho_relatorio.suffix.lower() == '.xlsx':
                     df_temp = pd.read_excel(caminho_relatorio, dtype=str)
                 else:
-                    try:
-                        df_temp = pd.read_csv(caminho_relatorio, sep=';', encoding='utf-8', dtype=str)
-                    except UnicodeDecodeError:
-                        df_temp = pd.read_csv(caminho_relatorio, sep=';', encoding='latin1', dtype=str)
+                    df_temp = self._ler_csv_resiliente(caminho_relatorio)
+                df_temp.columns = df_temp.columns.str.strip().str.replace('\n', ' ').str.replace('\r', '')
+                df_temp = df_temp.loc[:, ~df_temp.columns.duplicated()]
                 df_temp['Empresa_TOTVS'] = self._extrair_empresa_caminho(caminho_relatorio)
                 lista_dfs.append(df_temp)
-            except Exception: pass
+            except Exception as e:
+                print(f"[ERRO TOTVS] Falha ao ler {caminho_relatorio.name}: {e}")
 
         if not lista_dfs: return pd.DataFrame()
         df_totvs = pd.concat(lista_dfs, ignore_index=True)
@@ -526,7 +586,8 @@ class LeitorRelatorioTotvs:
                 return df_totvs
             else:
                 return pd.DataFrame()
-        except Exception:
+        except Exception as e:
+            print(f"[ERRO TOTVS] Falha ao consolidar relatórios REB405: {e}")
             return pd.DataFrame()
 
 
