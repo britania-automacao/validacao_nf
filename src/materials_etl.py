@@ -1,4 +1,5 @@
 # src/materials_etl.py
+import gc
 import os
 import pandas as pd
 from pathlib import Path
@@ -133,14 +134,39 @@ class LeitorQuiriusNFe:
 
         lista_dfs = []
         total = len(arquivos)
+        colunas_extra = ['Nº NF-e', 'CNPJ Emissor', 'Razão Social Emissor', 'Data Emissão']
+
         for idx, caminho in enumerate(arquivos, 1):
+            df_temp = None
             try:
                 print(f"[ETL QUIRIUS] Lendo arquivo {idx}/{total}: {caminho.name} ...")
                 df_temp = ler_arquivo_robusto(caminho)
-                df_temp['Pasta_Origem'] = caminho.parent.name
-                lista_dfs.append(df_temp)
+
+                col_chave = next((c for c in df_temp.columns if 'Chave' in c and 'Acesso' in c), None)
+                if not col_chave:
+                    print(f"[AVISO QUIRIUS] Coluna de Chave de Acesso não encontrada em {caminho.name}. Pulando.")
+                    continue
+
+                col_valor = self._encontrar_coluna_valor(df_temp)
+
+                # Extrai apenas as colunas necessárias e deduplica por arquivo para economizar RAM
+                dados_enxutos = {
+                    'Chave_Acesso': df_temp[col_chave].apply(self._limpar_chave),
+                    'Valor_QRI': df_temp[col_valor].apply(self._converter_moeda) if col_valor else 0.0,
+                    'Pasta_Origem': caminho.parent.name,
+                }
+                for col in colunas_extra:
+                    dados_enxutos[col] = df_temp[col] if col in df_temp.columns else ""
+
+                df_enxuto = pd.DataFrame(dados_enxutos)
+                df_enxuto = df_enxuto[df_enxuto['Chave_Acesso'] != ""]
+                df_enxuto = df_enxuto.drop_duplicates(subset=['Chave_Acesso'], keep='first').copy()
+                lista_dfs.append(df_enxuto)
             except Exception as e:
                 print(f"[ERRO QUIRIUS] Falha ao ler {caminho.name}: {e}")
+            finally:
+                del df_temp
+                gc.collect()
 
         if not lista_dfs:
             print("[ERRO CRÍTICO] Nenhum arquivo do Quirius pôde ser lido corretamente.")
@@ -148,33 +174,10 @@ class LeitorQuiriusNFe:
 
         print("[ETL QUIRIUS] Consolidando tabelas lidas...")
         df_quirius = pd.concat(lista_dfs, ignore_index=True)
-        
-        # Proteção contra relatórios duplicados na pasta do Quirius
-        df_quirius.drop_duplicates(inplace=True)
-        
-        col_chave = next((c for c in df_quirius.columns if 'Chave' in c and 'Acesso' in c), None)
-        if not col_chave:
-            print("[ERRO CRÍTICO] Coluna de Chave de Acesso não encontrada no Quirius!")
-            return pd.DataFrame()
+        del lista_dfs
+        gc.collect()
 
-        df_quirius['Chave_Acesso'] = df_quirius[col_chave].apply(self._limpar_chave)
-        df_quirius = df_quirius[df_quirius['Chave_Acesso'] != ""].copy()
-
-        col_valor = self._encontrar_coluna_valor(df_quirius)
-        if col_valor:
-            df_quirius['Valor_QRI'] = df_quirius[col_valor].apply(self._converter_moeda)
-        else:
-            df_quirius['Valor_QRI'] = 0.0
-
-        df_quirius = df_quirius.groupby('Chave_Acesso', as_index=False).agg({
-            'Valor_QRI': 'first',
-            'Nº NF-e': 'first',
-            'CNPJ Emissor': 'first',
-            'Razão Social Emissor': 'first',
-            'Data Emissão': 'first',
-            'Pasta_Origem': 'first'
-        })
-        
+        df_quirius = df_quirius.drop_duplicates(subset=['Chave_Acesso'], keep='first').copy()
         df_quirius.rename(columns={'Data Emissão': 'Data Emissão Quirius'}, inplace=True)
         print(f"[ETL QUIRIUS] Carregadas e agrupadas {len(df_quirius)} NF-es únicas.")
         return df_quirius
@@ -228,6 +231,8 @@ class LeitorOFBMateriais:
             return pd.DataFrame()
 
         df_totvs = pd.concat(lista_dfs, ignore_index=True)
+        del lista_dfs
+        gc.collect()
         
         # Proteção Blindada: Exclui linhas duplicadas oriundas de leitura de arquivos em subpastas de backup
         df_totvs.drop_duplicates(inplace=True)
