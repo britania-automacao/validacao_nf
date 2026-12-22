@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 :: Garante que a acentuação apareça corretamente no terminal
 chcp 65001 >nul
 

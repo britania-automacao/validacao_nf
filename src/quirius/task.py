@@ -140,15 +140,18 @@ class QuiriusExtractionTask:
                 logger.error(f"Falha Crítica ao processar a Extração: {e}")
                 logger.error("=> Marcando para repescagem e FECHANDO a aba com defeito.")
                 
-                # MATA A ABA TRAVADA
+                # MATA A ABA TRAVADA SEM DERRUBAR A SESSÃO DO CHROME
+                # Abre uma nova guia ANTES de fechar a antiga (fechar a última aba encerra o ChromeDriver)
                 try:
-                    driver.close() # Destrói fisicamente a aba onde a sessão expirou/travou
-                    if len(driver.window_handles) == 0:
-                        driver.switch_to.new_window('tab')
-                    else:
-                        driver.switch_to.window(driver.window_handles[-1])
-                except Exception:
-                    pass
+                    aba_antiga = driver.current_window_handle
+                    driver.switch_to.new_window('tab')
+                    aba_nova = driver.current_window_handle
+                    if aba_antiga in driver.window_handles and aba_antiga != aba_nova:
+                        driver.switch_to.window(aba_antiga)
+                        driver.close()
+                        driver.switch_to.window(aba_nova)
+                except Exception as e_close:
+                    logger.warning(f"Não foi possível reciclar a aba travada: {e_close}")
                     
             finally:
                 # Sempre limpa a pasta temp para não poluir
